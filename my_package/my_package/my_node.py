@@ -1,75 +1,114 @@
 #!/usr/bin/env python3
 
-import signal
-from typing import Callable
+# Sample solution for Week4's task 4.
+#
+# This Python program implements the TurtleBot3FSMC.
 
-from geometry_msgs.msg import Twist, TwistStamped, Vector3
+from enum import Enum
+import signal
+
+from auro_interfaces.msg import Obstacle
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from std_msgs.msg import Header
-from week_4.robochart_fsm import Clock, Const, Required, Scope, State, StateMachine
+from sensor_msgs.msg import LaserScan
+# RoboChart specific implementations
+from week_4.robochart_fsm import Input, junction, Output, Required, Scope, State, StateMachine
+from week_4.robochart_sequence_toolkit import extract, ran, Seq
+from week_4.robochart_set_toolkit import interval, union
 
-lvel = 0.1  # Linear velocity
-avel = 0.5  # Angular velocity
+# Constant defined in DetectorFSM.
+SCAN_THRESHOLD = 0.4
+
+class Direction(Enum):
+    LEFT = 0
+    RIGHT = 1
+    FRONT = 2
+
+    @classmethod
+    def default(cls):
+        return cls.LEFT  # Provide a default value
 
 
-class TurtleBot3FSMC(StateMachine):
+# We define DetectorFSM by inheriting from StateMachine
+class DetectorFSM(StateMachine):
 
-    # Constants, given at construction, and clocks
-    F: Const[int]
-    T: Const[int]
-    clock_C: Clock
+    # Variables
+    data: Seq[float] = Seq([])
 
-    # Provided by the robotic platform: requires IOperations
-    cmd_vel: Required[Callable[[TwistStamped], None]]
+    # Provided by the robotic platform: the input event scan, and the output event obstacle
+    scan: Required[Input[Seq[float]]]
+    obstacle: Required[Output[Direction]]
 
     def initial(self):
-        return self.Forward
+        return self.Idle
 
-    class Forward(State):
+    class Idle(State):
 
+        # No entry action
         def entry(self):
-            self.cmd_vel(TwistStamped(header=Header(),
-                                      twist=Twist(linear=Vector3(x=lvel, y=0.0, z=0.0),
-                                                  angular=Vector3(x=0.0, y=0.0, z=0.0))))
-            self.logger.info("In state 'FORWARD'")
+            self.logger.info("In state 'Idle'")
 
-        # Example of using a clock to trigger a transition after T time units
         def transitions(self):
-            if self.clock_C.since() >= self.F:
-                self.logger.info("Transition from 'FORWARD' to 'TURNING")
-                # Target state, and the transition's action
-                return self.Turning, self.clock_C.reset
+            if self.scan.triggered():
 
-    class Turning(State):
+                self.logger.info("Transition on 'scan' event triggered to junction")
 
-        def entry(self):
-            self.cmd_vel(TwistStamped(header=Header(),
-                                      twist=Twist(linear=Vector3(x=0.0, y=0.0, z=0.0),
-                                                  angular=Vector3(x=0.0, y=0.0, z=avel))))
-            self.logger.info("In state 'TURNING'")
+                # Implementation of RoboChart trigger: scan?data
+                # Save value communicated via the event 'scan' into data variable, consuming
+                # the event.
+                self.data = self.scan.take()
 
-        # Check transitions out of state Turning. As in RoboChart, since(C) counts whole time
-        # units, so since(C) > F is enabled after F+1 time units.
-        def transitions(self):
-            if self.clock_C.since() > self.T:
-                self.logger.info("Transition from 'TURNING' to 'FORWARD")
-                return self.Forward, self.clock_C.reset
+                # Junction: a decision point, whose transitions are taken in order. Each
+                # transition out of the junction has a guard, and all lead back to Idle. If no
+                # guard holds, the machine waits in the junction, and cannot be interrupted. Since
+                # the guards only depend on data, which does not change, it is deadlocked there.
+                @junction
+                def j0():
+                    # Indices of sequences start at 1, as in RoboChart.
+                    front = min(ran(extract(union(interval(345, 359), interval(1, 14)),
+                                            self.data)))
+                    left = min(ran(extract(interval(16, 43), self.data)))
+                    right = min(ran(extract(interval(315, 343), self.data)))
+
+                    if front < SCAN_THRESHOLD:
+                        self.logger.info("obstacle: front")
+                        def action():
+                            self.obstacle(Direction.FRONT)
+                        return self.Idle, action
+                    elif left < SCAN_THRESHOLD:
+                        self.logger.info("obstacle: left")
+                        def action():
+                            self.obstacle(Direction.LEFT)
+                        return self.Idle, action
+                    elif right < SCAN_THRESHOLD:
+                        self.logger.info("obstacle: right")
+                        def action():
+                            self.obstacle(Direction.RIGHT)
+                        return self.Idle, action
+                    else: # None apply, so back to idle with no action
+                        return self.Idle
+
+                # Transition scan?data to the junction
+                return j0
 
 
-# The robotic platform, providing the cmd_vel operation: provides IOperations
+# The robotic platform: its events.
 class TurtleBot3Platform(Scope):
-    cmd_vel: Callable[[TwistStamped], None]
+    scan: Input[Seq[float]]
+    obstacle: Output[Direction]
 
 
-class TurtleBot3FSMCNode(Node):
+class DetectorFSMNode(Node):
 
     def __init__(self):
-        super().__init__('TurtleBot3FSMC')
+        super().__init__('DetectorFSMNode')
 
         # ROS2 Outputs
-        self.publisher = self.create_publisher(TwistStamped, 'cmd_vel', 1)
+        self.publisher = self.create_publisher(Obstacle, 'obstacle', 1)
+
+        # ROS2 Inputs
+        self.subscriber = self.create_subscription(LaserScan, 'scan', self.scan_callback, 1)
 
         # Periodic callback for executing FSM
         self.timer_period = 0.1  # 100 milliseconds = 10 Hz for the control loop
@@ -78,19 +117,39 @@ class TurtleBot3FSMCNode(Node):
 
         self.timer = self.create_timer(self.timer_period, self.control_loop)
 
-        # Setup of robotic platform
-        self.platform = TurtleBot3Platform(cmd_vel=self.cmd_vel)
+        # Setup of robotic platform, whose output event obstacle is implemented by send_obstacle
+        self.platform = TurtleBot3Platform(obstacle=self.send_obstacle)
 
-        # Setup the state machine itself, with its constants given by ROS parameters
-        self.stm = TurtleBot3FSMC(self.get_logger(), self.timer_period, self.time_unit,
-                                  parent=self.platform,
-                                  F=int(self.declare_parameter('F', 1).value),
-                                  T=int(self.declare_parameter('T', 4).value))
+        # Setup the state machine itself. This checks that everything it requires is provided.
+        self.stm = DetectorFSM(self.get_logger(), self.timer_period, self.time_unit,
+                               parent=self.platform)
 
-    def cmd_vel(self, msg):
-        self.get_logger().info(
-            f'Publishing cmd_vel: linear.x={msg.twist.linear.x}, angular.z={msg.twist.angular.z}')
+    def send_obstacle(self, value):
+        msg = Obstacle()
+
+        # Mapping between model types and ROS2 Obstacle message type
+        match value:
+            case Direction.FRONT:
+                msg.data = Obstacle.FRONT
+            case Direction.LEFT:
+                msg.data = Obstacle.LEFT
+            case Direction.RIGHT:
+                msg.data = Obstacle.RIGHT
+
+        #self.get_logger().info(f'Publishing obstacle: {msg}')
         self.publisher.publish(msg)
+
+    def scan_callback(self, msg):
+        # self.get_logger().info("Received message on topic 'scan'")
+
+        # We set the event in the platform, passing the data, mapping from a ROS message
+        # type, in this case, LaserScan, to a type that corresponds to the sequence of reals
+        # in RoboChart.
+        self.platform.scan.set(Seq(msg.ranges))
+
+        # Step the machine in response to the event, without stepping its clocks. Unless
+        # consumed in this step, the event is then cleared.
+        self.stm.execute(timed=False)
 
     def control_loop(self):
 
@@ -107,7 +166,7 @@ def main(args=None):
 
     rclpy.init(args=args)
 
-    node = TurtleBot3FSMCNode()
+    node = DetectorFSMNode()
 
     # Stop cleanly on Ctrl+C (SIGINT) or a request to terminate (SIGTERM).
     try:
